@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Teams Inbox MCP</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; width: 340px; margin: 0; padding: 12px; color: #1f1f1f; }
+  h1 { font-size: 14px; margin: 0 0 10px; }
+  .row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; }
+  .row > span:last-child { text-align: right; }
+  .label { color: #616161; white-space: nowrap; }
+  .ok { color: #0e7a0d; } .bad { color: #b10e1c; } .warn { color: #8a5a00; }
+  fieldset { border: 1px solid #e0e0e0; border-radius: 6px; margin: 10px 0; padding: 8px 10px; }
+  legend { color: #616161; padding: 0 4px; }
+  label { display: block; margin: 6px 0 2px; color: #616161; }
+  input { width: 100%; box-sizing: border-box; padding: 5px 6px; border: 1px solid #c8c8c8; border-radius: 4px; font: inherit; }
+  button { font: inherit; padding: 5px 10px; border-radius: 4px; border: 1px solid #c8c8c8; background: #fff; cursor: pointer; margin: 6px 6px 0 0; }
+  button.primary { background: #5b5fc7; border-color: #5b5fc7; color: #fff; }
+  pre { background: #f5f5f5; padding: 6px; border-radius: 4px; max-height: 220px; overflow: auto; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+  <h1>Teams Inbox MCP</h1>
+  <div class="row"><span class="label">Servidor MCP</span><span id="bridge">…</span></div>
+  <div class="row"><span class="label">Sessão do Teams</span><span id="session">…</span></div>
+  <div class="row"><span class="label">Última leitura</span><span id="poll">…</span></div>
+  <div class="row"><span class="label">Na fila</span><span id="queued">…</span></div>
+
+  <fieldset>
+    <legend>Configurações</legend>
+    <label for="prefix">Prefixo das respostas</label>
+    <input id="prefix">
+    <label for="port">Porta do servidor local</label>
+    <input id="port" type="number" min="1024" max="65535">
+    <button class="primary" id="save">Salvar</button><button id="reconnect">Reconectar</button>
+  </fieldset>
+
+  <button id="pollNow">Ler agora</button><button id="details">Detalhes</button>
+  <pre id="out" hidden></pre>
+  <script src="popup.js"></script>
+</body>
+</html>

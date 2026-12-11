@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "teams-inbox": {
+      "command": "node",
+      "args": ["/caminho/para/teams-extension-mcp/mcp-server/src/index.js"],
+      "autoApprove": ["teams_inbox_wait", "teams_inbox_list", "teams_status"]
+    }
+  }
+}

@@ -1,0 +1,3 @@
+node_modules/
+.kiro/settings/mcp.json
+.DS_Store
