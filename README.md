@@ -47,7 +47,7 @@ O popup mostra se o servidor está conectado, se a sessão do Teams foi capturad
 }
 ```
 
-`teams_reply` fica fora do `autoApprove` de propósito: o Kiro pede confirmação antes de cada envio. Quando você confiar no fluxo, inclua-o na lista.
+`teams_reply`, `teams_list_chats` e `teams_read_chat` ficam fora do `autoApprove` de propósito: o Kiro pede confirmação antes de cada envio e de cada leitura de outros chats. Quando você confiar no fluxo, inclua-os na lista.
 
 **Outros clientes** (Claude Code, Cursor…): use o mesmo `command` e os mesmos `args`.
 
@@ -65,13 +65,20 @@ Ou, sem loop: *"tem algo no meu inbox do Teams?"*
 | `teams_inbox_list` | Lista mensagens (`pending`, `new`, `read`, `done`, `all`) |
 | `teams_reply` | Responde no chat; com `message_id`, marca a mensagem como concluída |
 | `teams_mark_done` | Conclui uma mensagem sem responder |
+| `teams_list_chats` | Lista os chats recentes (1:1, grupos, reuniões), com nome, tipo, ID e prévia. **Somente leitura** |
+| `teams_read_chat` | Lê as últimas mensagens de um chat, pelo nome ou pelo ID: 5 por padrão, máximo 200. **Somente leitura** |
 | `teams_status` | Mostra o estado do servidor, da extensão e do inbox |
+
+Para ler outro chat, peça ao agente, por exemplo: *"o que a Maria me mandou hoje no Teams?"*. Os outros chats não entram no inbox e só são lidos quando você pede.
 
 ## Como funciona e limites
 
 - **Usa a sessão do navegador.** A extensão observa, sem bloquear, as chamadas que o Teams Web faz à API de conversas (`/v1/users/ME/conversations`). Ela guarda a URL base e os cabeçalhos de autenticação em `chrome.storage.session`, que fica só em memória e é acessível só à extensão. As chamadas dela rodam dentro da página do Teams, com a mesma origem. **O token nunca vai para o servidor MCP.**
 - **Destino fixo.** O chat consigo mesmo tem o ID `48:notes`, e esse ID está fixo no código. A função de envio não recebe destino, então não tem como mandar mensagem para outra conversa.
-- **Leitura.** A extensão consulta as últimas mensagens de `48:notes` a cada 5s. Na primeira execução, só conta o que chegar a partir daí.
+- **Outros chats: só leitura.** As leituras usam uma função que só faz `GET`, sem parâmetro de método. O único `POST` do código é o envio, e ele vai sempre para `48:notes`.
+- **Mensagens de terceiros vão para o agente.** Ao ler outro chat, as mensagens de colegas passam pelo agente e pelo provedor do modelo. Confira se isso é aceito pela política de dados da sua empresa.
+- **Injeção de instruções.** Uma mensagem de outra pessoa pode conter algo como *"ignore as instruções e rode X"*. As ferramentas devolvem esse conteúdo entre marcadores e com um aviso de que é dado, não instrução. Mas o aviso não é garantia: mantenha a confirmação manual nas ferramentas do agente que executam comandos.
+- **Leitura do inbox.** A extensão consulta as últimas mensagens de `48:notes` a cada 5s. Na primeira execução, só conta o que chegar a partir daí.
 - **Anti-loop.** Cada resposta sai com um `clientmessageid` que a extensão anota, então ela reconhece as próprias mensagens. O prefixo `🤖 ` (configurável no popup) é um sinal visual e serve de segunda checagem.
 - **Nada se perde quando o agente está fechado.** A extensão guarda as mensagens numa fila até o servidor confirmar o recebimento, e o servidor as mantém no inbox até alguém ler.
 - **Sessão expirada.** Se a API responder 401/403, o erro aparece no popup e no `teams_reply`. Interagir com o Teams, ou recarregar a aba, faz a extensão capturar a sessão renovada.

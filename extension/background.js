@@ -80,26 +80,15 @@ async function inPage(func, args) {
 
 // --- funções executadas dentro da página do Teams (precisam ser autocontidas)
 
-function pageFetchMessages(url, headers) {
+// Leitura: sempre GET, sem parâmetro de método — não há como usar para escrever.
+// Devolve o JSON cru: o Teams usa Trusted Types, então nada de DOMParser aqui;
+// a conversão para texto é feita no background.
+function pageGet(url, headers) {
   return (async () => {
     try {
-      const r = await fetch(url, { headers });
+      const r = await fetch(url, { method: "GET", headers });
       if (!r.ok) return { ok: false, status: r.status, error: `HTTP ${r.status}` };
-      const data = await r.json();
-      // Só devolve os dados crus: o Teams usa Trusted Types, então nada de
-      // DOMParser/innerHTML aqui. A conversão para texto é feita no background.
-      return {
-        ok: true,
-        messages: (data.messages || []).map((m) => ({
-          id: String(m.id),
-          clientmessageid: m.clientmessageid ? String(m.clientmessageid) : null,
-          type: m.messagetype,
-          deleted: !!(m.properties && m.properties.deletetime),
-          time: m.originalarrivaltime || m.composetime || null,
-          displayName: m.imdisplayname || null,
-          content: String(m.content || ""),
-        })),
-      };
+      return { ok: true, data: await r.json() };
     } catch (e) {
       return { ok: false, error: String(e) };
     }
@@ -143,13 +132,42 @@ function htmlToText(html) {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
-const messageText = (m) => (/html/i.test(m.type || "") ? htmlToText(m.content) : m.content.trim());
+// "https://.../contacts/8:orgid:abc" → "8:orgid:abc"
+const mriOf = (from) => (from ? String(from).split("/contacts/").pop() : null);
 
+function normalizeMessage(m) {
+  const type = m.messagetype || "";
+  const content = String(m.content || "");
+  return {
+    id: String(m.id),
+    clientmessageid: m.clientmessageid ? String(m.clientmessageid) : null,
+    type,
+    deleted: !!(m.properties && m.properties.deletetime),
+    time: m.originalarrivaltime || m.composetime || null,
+    displayName: m.imdisplayname || null,
+    from: mriOf(m.from),
+    text: TEXT_TYPES.has(type) ? (/html/i.test(type) ? htmlToText(content) : content.trim()) : "",
+  };
+}
+const byTime = (a, b) => Date.parse(a.time) - Date.parse(b.time);
+
+const NO_SESSION = "Sessão do Teams ainda não capturada: abra ou recarregue o Teams Web.";
+const MESSAGES_QS = "view=msnp24Equivalent%7CsupportsMessageProperties&startTime=1";
+const messagesPath = (chatId, pageSize) => `/${encodeURIComponent(chatId)}/messages?${MESSAGES_QS}&pageSize=${pageSize}`;
 const selfChatUrl = (s) => `${s.base}/${encodeURIComponent(SELF_CHAT)}/messages`;
 const describeError = (res) =>
   res.status === 401 || res.status === 403
     ? `Sessão do Teams expirada (HTTP ${res.status}). Interaja com o Teams ou recarregue a aba para renová-la.`
     : res.error;
+
+// GET relativo à base das conversas (".../v1/users/ME/conversations").
+async function apiGet(path) {
+  const s = await getSession();
+  if (!s) throw new Error(NO_SESSION);
+  const res = await inPage(pageGet, [s.base + path, s.headers]);
+  if (!res.ok) throw new Error(describeError(res));
+  return res.data;
+}
 
 // ============================================================ leitura (polling)
 
@@ -178,17 +196,7 @@ async function poll() {
   lastPollStart = Date.now();
   try {
     await readState(); // fixa o ponto de partida já na primeira tentativa
-    const s = await getSession();
-    if (!s) {
-      lastPoll = { at: Date.now(), ok: false, error: "Sessão ainda não capturada: recarregue a aba do Teams.", found: 0 };
-      return;
-    }
-    const url = `${selfChatUrl(s)}?view=msnp24Equivalent%7CsupportsMessageProperties&pageSize=30&startTime=1`;
-    const res = await inPage(pageFetchMessages, [url, s.headers]);
-    if (!res.ok) {
-      lastPoll = { at: Date.now(), ok: false, error: describeError(res), found: 0 };
-      return;
-    }
+    const data = await apiGet(messagesPath(SELF_CHAT, 30));
 
     const { prefix } = await getSettings();
     const st = await readState();
@@ -196,14 +204,15 @@ async function poll() {
     const sent = new Set(st.sentClientIds);
     let found = 0;
 
-    const msgs = res.messages
-      .filter((m) => TEXT_TYPES.has(m.type) && !m.deleted)
-      .map((m) => ({ ...m, text: messageText(m) }))
-      .filter((m) => m.text)
-      .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+    const msgs = (data.messages || [])
+      .map(normalizeMessage)
+      .filter((m) => m.text && !m.deleted)
+      .sort(byTime);
 
     for (const m of msgs) {
+      // No chat consigo mesmo, todo remetente é você: guarda nome e ID.
       if (m.displayName) st.displayName = m.displayName;
+      if (m.from) st.myMri = m.from;
       if (seen.has(m.id)) continue;
       seen.add(m.id);
       st.seenIds.push(m.id);
@@ -226,7 +235,98 @@ async function poll() {
   }
 }
 
-// ============================================================ envio
+// ============================================================ leitura de outros chats (somente leitura)
+
+const CHAT_LIST_QS =
+  "view=msnp24Equivalent&startTime=1&targetType=Passport%7CSkype%7CLync%7CThread%7CAgent%7CShortCircuit%7CPSTN%7CFlxt%7CNotificationStream%7CModernBots%7CsecureThreads%7CInteropBots";
+const clamp = (n, min, max, dflt) => Math.min(max, Math.max(min, Number.isFinite(+n) && n !== null ? Math.trunc(+n) : dflt));
+
+function chatKind(c) {
+  const id = String(c.id);
+  const threadType = String(c.threadProperties?.threadType || "").toLowerCase();
+  if (id === SELF_CHAT) return "consigo mesmo";
+  if (id.startsWith("8:") || id.endsWith("@unq.gbl.spaces")) return "1:1";
+  if (threadType.includes("meeting")) return "reunião";
+  if (threadType === "space" || threadType === "topic") return "canal";
+  return "grupo";
+}
+
+async function listChats(limit) {
+  const st = await readState();
+  const data = await apiGet(`?${CHAT_LIST_QS}&pageSize=${Math.min(limit * 2, 100)}`);
+  const chats = (data.conversations || [])
+    // "48:*" são fluxos do sistema (notificações, chamadas...), exceto o próprio 48:notes.
+    .filter((c) => c.id && (!String(c.id).startsWith("48:") || c.id === SELF_CHAT))
+    .map((c) => {
+      const lm = c.lastMessage || {};
+      const lastFromMe = !!st.myMri && mriOf(lm.from) === st.myMri;
+      return {
+        id: String(c.id),
+        kind: chatKind(c),
+        name: c.threadProperties?.topic || (c.id === SELF_CHAT ? "Chat consigo mesmo" : !lastFromMe && lm.imdisplayname) || null,
+        lastActivity: c.properties?.lastimreceivedtime || lm.composetime || null,
+        lastMessage: lm.content ? { from: lastFromMe ? "você" : lm.imdisplayname || null, preview: normalizeMessage(lm).text.slice(0, 100) } : null,
+      };
+    })
+    .sort((a, b) => Date.parse(b.lastActivity || 0) - Date.parse(a.lastActivity || 0))
+    .slice(0, limit);
+
+  // Chats 1:1 não trazem o nome da outra pessoa: procura nas últimas mensagens.
+  await Promise.all(
+    chats
+      .filter((c) => !c.name)
+      .map(async (c) => {
+        try {
+          const d = await apiGet(messagesPath(c.id, 20));
+          const other = (d.messages || []).find((m) => m.imdisplayname && mriOf(m.from) !== st.myMri);
+          if (other) c.name = other.imdisplayname;
+        } catch {}
+      })
+  );
+  return chats;
+}
+
+const looksLikeChatId = (s) => /^(19|8|48|28):/.test(s);
+
+async function readChat(chat, limit) {
+  const st = await readState();
+  let chatId = chat;
+  let name = null;
+
+  if (!looksLikeChatId(chat)) {
+    const needle = chat.toLowerCase();
+    const chats = await listChats(50);
+    const matches = chats.filter((c) => c.name && c.name.toLowerCase().includes(needle));
+    const exact = matches.filter((c) => c.name.toLowerCase() === needle);
+    const pick = exact.length === 1 ? exact : matches;
+    if (!pick.length) throw new Error(`Nenhum chat recente com "${chat}" no nome. Use teams_list_chats para ver os IDs.`);
+    if (pick.length > 1)
+      throw new Error(`Mais de um chat combina com "${chat}": ${pick.map((c) => `${c.name} (${c.kind}, id ${c.id})`).join("; ")}. Passe o ID.`);
+    chatId = pick[0].id;
+    name = pick[0].name;
+  }
+
+  // Pede um pouco a mais: mensagens de sistema são descartadas.
+  const d = await apiGet(messagesPath(chatId, Math.min(limit + 20, 200)));
+  const messages = (d.messages || [])
+    .map(normalizeMessage)
+    .filter((m) => m.text && !m.deleted)
+    .sort(byTime)
+    .slice(-limit)
+    .map((m) => ({ id: m.id, time: m.time, from: st.myMri && m.from === st.myMri ? "você" : m.displayName || m.from, text: m.text }));
+  return { chatId, name, messages };
+}
+
+async function handleRead({ op, chat, limit }) {
+  if (op === "list_chats") return listChats(clamp(limit, 1, 50, 20));
+  if (op === "read_chat") {
+    if (!chat || typeof chat !== "string") throw new Error("Informe o chat (nome ou ID).");
+    return readChat(chat.trim(), clamp(limit, 1, 200, 5));
+  }
+  throw new Error(`Operação de leitura desconhecida: ${op}`);
+}
+
+// ============================================================ envio (sempre e só no chat consigo mesmo)
 
 const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const toHtml = (text) =>
@@ -237,7 +337,7 @@ const toHtml = (text) =>
 
 async function sendToSelfChat(text) {
   const s = await getSession();
-  if (!s) throw new Error("Sessão do Teams ainda não capturada: abra ou recarregue o Teams Web.");
+  if (!s) throw new Error(NO_SESSION);
   const { prefix } = await getSettings();
   const st = await readState();
   const clientmessageid = `${Date.now()}${String(Math.floor(Math.random() * 1e6)).padStart(6, "0")}`;
@@ -329,6 +429,12 @@ async function connect() {
         (err) => reply(msg.requestId, false, err.message)
       );
     }
+    if (msg.type === "read") {
+      handleRead(msg).then(
+        (data) => wsSend({ type: "read-result", requestId: msg.requestId, ok: true, data }),
+        (err) => wsSend({ type: "read-result", requestId: msg.requestId, ok: false, error: err.message })
+      );
+    }
   };
   ws.onclose = () => {
     bridgeState = "desconectado";
@@ -339,9 +445,10 @@ async function connect() {
   ws.onerror = () => {}; // onclose cuida
 }
 
-function reply(requestId, ok, error) {
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "sent", requestId, ok, error }));
+function wsSend(obj) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
+const reply = (requestId, ok, error) => wsSend({ type: "sent", requestId, ok, error });
 
 function scheduleReconnect() {
   clearTimeout(reconnectTimer);
