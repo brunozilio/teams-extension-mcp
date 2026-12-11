@@ -86,13 +86,8 @@ function pageFetchMessages(url, headers) {
       const r = await fetch(url, { headers });
       if (!r.ok) return { ok: false, status: r.status, error: `HTTP ${r.status}` };
       const data = await r.json();
-      const toText = (html) => {
-        const doc = new DOMParser().parseFromString(html || "", "text/html");
-        doc.querySelectorAll("img[alt]").forEach((i) => i.replaceWith(i.alt));
-        doc.querySelectorAll("br").forEach((b) => b.replaceWith("\n"));
-        doc.querySelectorAll("p,div,li,pre").forEach((b) => b.append("\n"));
-        return (doc.body.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
-      };
+      // Só devolve os dados crus: o Teams usa Trusted Types, então nada de
+      // DOMParser/innerHTML aqui. A conversão para texto é feita no background.
       return {
         ok: true,
         messages: (data.messages || []).map((m) => ({
@@ -102,7 +97,7 @@ function pageFetchMessages(url, headers) {
           deleted: !!(m.properties && m.properties.deletetime),
           time: m.originalarrivaltime || m.composetime || null,
           displayName: m.imdisplayname || null,
-          text: /html/i.test(m.messagetype || "") ? toText(m.content) : String(m.content || "").trim(),
+          content: String(m.content || ""),
         })),
       };
     } catch (e) {
@@ -127,6 +122,29 @@ function pageSendMessage(url, headers, body) {
   })();
 }
 
+// HTML do conteúdo da mensagem → texto puro, só com manipulação de string
+// (o conteúdo nunca é interpretado como HTML).
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+function htmlToText(html) {
+  return html
+    .replace(/<img\b[^>]*?\balt\s*=\s*"([^"]*)"[^>]*>/gi, "$1") // emojis viram o caractere
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|pre|h[1-6]|blockquote|tr)\s*>/gi, "\n")
+    .replace(/<li\b[^>]*>/gi, "- ")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+      if (e[0] === "#") {
+        const code = e[1].toLowerCase() === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+      }
+      return ENTITIES[e.toLowerCase()] ?? m;
+    })
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+const messageText = (m) => (/html/i.test(m.type || "") ? htmlToText(m.content) : m.content.trim());
+
 const selfChatUrl = (s) => `${s.base}/${encodeURIComponent(SELF_CHAT)}/messages`;
 const describeError = (res) =>
   res.status === 401 || res.status === 403
@@ -141,8 +159,12 @@ let lastPoll = { at: null, ok: null, error: null, found: 0 };
 
 async function readState() {
   const { readState: st } = await chrome.storage.local.get("readState");
-  // Primeira execução: só conta o que chegar daqui pra frente.
-  return st || { seenIds: [], lastTs: Date.now(), sentClientIds: [], displayName: null };
+  if (st) return st;
+  // Primeira execução: só conta o que chegar daqui pra frente. Grava na hora,
+  // para que mensagens enviadas enquanto as leituras falham não se percam.
+  const fresh = { seenIds: [], lastTs: Date.now(), sentClientIds: [], displayName: null };
+  await chrome.storage.local.set({ readState: fresh });
+  return fresh;
 }
 const saveReadState = (st) => {
   st.seenIds = st.seenIds.slice(-1000);
@@ -155,6 +177,7 @@ async function poll() {
   polling = true;
   lastPollStart = Date.now();
   try {
+    await readState(); // fixa o ponto de partida já na primeira tentativa
     const s = await getSession();
     if (!s) {
       lastPoll = { at: Date.now(), ok: false, error: "Sessão ainda não capturada: recarregue a aba do Teams.", found: 0 };
@@ -174,7 +197,9 @@ async function poll() {
     let found = 0;
 
     const msgs = res.messages
-      .filter((m) => TEXT_TYPES.has(m.type) && !m.deleted && m.text)
+      .filter((m) => TEXT_TYPES.has(m.type) && !m.deleted)
+      .map((m) => ({ ...m, text: messageText(m) }))
+      .filter((m) => m.text)
       .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
 
     for (const m of msgs) {
